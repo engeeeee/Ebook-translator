@@ -9,7 +9,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
 import re
 
@@ -38,17 +38,22 @@ except ImportError:
 
 @dataclass
 class Block:
-    """A translatable text block."""
+    """A translatable text block or image."""
     id: int
-    type: str  # paragraph, heading, list, quote, code
+    type: str  # paragraph, heading, list, quote, code, image
     source_text: str
     translated_text: str = ""
     skip: bool = False
     # Format preservation
     original_html: str = ""  # Original HTML for format preservation
     tag_name: str = ""  # Original HTML tag name
+    css_classes: str = ""  # Original CSS classes
     # Page tracking
     page_number: int = 0  # Page number (0 = not set)
+    # Image support
+    image_data: Optional[bytes] = None  # Image binary data
+    image_filename: str = ""  # Image filename in EPUB
+    image_alt: str = ""  # Image alt text
 
 
 @dataclass
@@ -57,6 +62,7 @@ class Chapter:
     id: int
     title: str
     blocks: List[Block]
+    file_name: str = ""  # Original filename in EPUB
 
 
 @dataclass
@@ -65,6 +71,8 @@ class Book:
     title: str
     author: str
     chapters: List[Chapter]
+    images: Optional[Dict[str, bytes]] = None  # filename -> image data
+    original_css: str = ""  # Original CSS styles
 
 
 # ==================== Parser ====================
@@ -93,16 +101,33 @@ class BookParser:
             raise ValueError(f"Unsupported format: {ext}")
     
     def _parse_epub(self, file_path: str) -> Book:
-        """Parse EPUB file."""
-        book = epub.read_epub(file_path)
+        """Parse EPUB file with images and CSS preservation."""
+        epub_book = epub.read_epub(file_path)
         
-        title = self._get_meta(book, "title") or "Untitled"
-        author = self._get_meta(book, "creator") or "Unknown"
+        title = self._get_meta(epub_book, "title") or "Untitled"
+        author = self._get_meta(epub_book, "creator") or "Unknown"
+        
+        # Extract all images
+        images: Dict[str, bytes] = {}
+        for item in epub_book.get_items():
+            if item.get_type() == ebooklib.ITEM_IMAGE:
+                img_name = item.get_name()
+                # Normalize path - just use filename
+                img_filename = Path(img_name).name
+                images[img_filename] = item.get_content()
+                # Also store with full path
+                images[img_name] = item.get_content()
+        
+        # Extract CSS
+        original_css = ""
+        for item in epub_book.get_items():
+            if item.get_type() == ebooklib.ITEM_STYLE:
+                original_css += item.get_content().decode("utf-8", errors="ignore") + "\n"
         
         chapters = []
         chapter_id = 0
         
-        for item in book.get_items():
+        for item in epub_book.get_items():
             if item.get_type() == ebooklib.ITEM_DOCUMENT:
                 content = item.get_content().decode("utf-8", errors="ignore")
                 soup = BeautifulSoup(content, "lxml")
@@ -116,7 +141,7 @@ class BookParser:
                 if not body:
                     body = soup
                 
-                blocks = self._extract_blocks(body, chapter_id * 1000)
+                blocks = self._extract_blocks(body, chapter_id * 1000, images=images)
                 
                 # Fallback: if no blocks found, try to get all text
                 if not blocks:
@@ -127,10 +152,21 @@ class BookParser:
                             blocks.append(Block(id=chapter_id * 1000 + i, type='paragraph', source_text=para))
                 
                 if blocks:
-                    chapters.append(Chapter(id=chapter_id, title=ch_title, blocks=blocks))
+                    chapters.append(Chapter(
+                        id=chapter_id, 
+                        title=ch_title, 
+                        blocks=blocks,
+                        file_name=item.get_name()
+                    ))
                     chapter_id += 1
         
-        return Book(title=title, author=author, chapters=chapters)
+        return Book(
+            title=title, 
+            author=author, 
+            chapters=chapters,
+            images=images,
+            original_css=original_css
+        )
     
     def _get_meta(self, book, key: str) -> Optional[str]:
         try:
@@ -139,21 +175,52 @@ class BookParser:
         except:
             return None
     
-    def _extract_blocks(self, element, start_id: int, page_num: int = 1) -> List[Block]:
+    def _extract_blocks(self, element, start_id: int, page_num: int = 1, images: Dict[str, bytes] = None) -> List[Block]:
         """Extract blocks from HTML element with format preservation.
         
         Args:
             element: BeautifulSoup element to extract from
             start_id: Starting block ID
             page_num: Current page number
+            images: Dict of image filename -> data
         """
         blocks = []
         block_id = start_id
         char_count = 0
         virtual_page_size = 2000  # Characters per virtual page
         current_page = page_num
+        images = images or {}
         
-        # Try standard block elements first
+        # First, find all images and add them as blocks
+        for img in element.find_all('img'):
+            src = img.get('src', '')
+            alt = img.get('alt', '')
+            
+            # Try to find image data
+            img_filename = Path(src).name if src else ''
+            img_data = None
+            
+            if src in images:
+                img_data = images[src]
+            elif img_filename in images:
+                img_data = images[img_filename]
+            
+            if img_data or src:  # Keep image block even without data (for path reference)
+                blocks.append(Block(
+                    id=block_id,
+                    type='image',
+                    source_text=alt or f"[Image: {img_filename}]",
+                    skip=True,  # Images don't need translation
+                    original_html=str(img),
+                    tag_name='img',
+                    page_number=current_page,
+                    image_data=img_data,
+                    image_filename=img_filename or src,
+                    image_alt=alt
+                ))
+                block_id += 1
+        
+        # Try standard block elements
         block_elements = element.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'div'])
         
         for child in block_elements:
@@ -170,6 +237,13 @@ class BookParser:
             text = child.get_text(strip=True)
             if not text or len(text) < 3:
                 continue
+            
+            # Get CSS classes
+            classes = child.get('class', [])
+            if isinstance(classes, list):
+                css_classes = ' '.join(classes)
+            else:
+                css_classes = str(classes)
             
             # Determine block type
             if child.name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
@@ -198,6 +272,7 @@ class BookParser:
                 skip=skip,
                 original_html=str(child),  # Preserve original HTML
                 tag_name=child.name,
+                css_classes=css_classes,
                 page_number=current_page
             ))
             block_id += 1
@@ -671,11 +746,29 @@ Guidelines:
 # ==================== Exporter ====================
 
 class BookExporter:
-    """Export translated book with format preservation."""
+    """Export translated book with format preservation, TOC, and images."""
     
     def export_html(self, book: Book, output_path: str):
-        """Export as HTML with preserved formatting and page markers."""
-        html = f"""<!DOCTYPE html>
+        """Export as HTML with TOC, images, and page markers."""
+        import base64
+        
+        # Build TOC entries
+        toc_entries = []
+        for i, chapter in enumerate(book.chapters):
+            toc_entries.append(f'<li><a href="#chapter-{i}">{self._escape(chapter.title)}</a></li>')
+        
+        toc_html = ""
+        if len(toc_entries) > 1:
+            toc_html = f'''
+    <nav class="toc">
+        <h2>目录 / Table of Contents</h2>
+        <ul>
+            {"".join(toc_entries)}
+        </ul>
+    </nav>
+'''
+        
+        html = f'''<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -709,6 +802,32 @@ class BookExporter:
             font-style: italic;
             color: #666;
             margin-bottom: 2em;
+        }}
+        .toc {{
+            background: #f5f5f5;
+            padding: 1.5em 2em;
+            margin: 2em 0;
+            border-radius: 8px;
+            border-left: 4px solid var(--accent-color);
+        }}
+        .toc h2 {{
+            margin-top: 0;
+            font-size: 1.3em;
+            color: var(--primary-color);
+        }}
+        .toc ul {{
+            list-style: none;
+            padding-left: 0;
+        }}
+        .toc li {{
+            margin: 0.5em 0;
+        }}
+        .toc a {{
+            color: var(--accent-color);
+            text-decoration: none;
+        }}
+        .toc a:hover {{
+            text-decoration: underline;
         }}
         .chapter-title {{
             font-size: 1.6em;
@@ -766,22 +885,39 @@ class BookExporter:
             padding: 0.5em;
             border-top: 1px dashed #ccc;
         }}
+        .book-image {{
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin: 1.5em auto;
+            border-radius: 4px;
+        }}
+        .image-caption {{
+            text-align: center;
+            font-style: italic;
+            color: #666;
+            font-size: 0.9em;
+            margin-top: -1em;
+            margin-bottom: 1.5em;
+        }}
         em, i {{ font-style: italic; }}
         strong, b {{ font-weight: bold; }}
         a {{ color: var(--accent-color); }}
         @media print {{
             .page-marker {{ page-break-before: always; }}
+            .toc {{ page-break-after: always; }}
         }}
     </style>
 </head>
 <body>
     <h1 class="book-title">{self._escape(book.title)}</h1>
     <p class="book-author">by {self._escape(book.author or 'Unknown Author')}</p>
-"""
+{toc_html}
+'''
         
         last_page = 0
-        for chapter in book.chapters:
-            html += f'\n    <h2 class="chapter-title">{self._escape(chapter.title)}</h2>\n'
+        for i, chapter in enumerate(book.chapters):
+            html += f'\n    <h2 class="chapter-title" id="chapter-{i}">{self._escape(chapter.title)}</h2>\n'
             
             for block in chapter.blocks:
                 # Add page marker when page changes
@@ -789,41 +925,60 @@ class BookExporter:
                     html += f'    <div class="page-marker" id="page-{block.page_number}">— Page {block.page_number} —</div>\n'
                     last_page = block.page_number
                 
-                text = block.translated_text or block.source_text
-                html += self._block_to_html(block, text)
+                html += self._block_to_html(block, book.images)
         
         html += "</body>\n</html>"
         
         with open(output_path, 'w', encoding='utf-8') as f:
             f.write(html)
     
-    def _block_to_html(self, block: Block, text: str) -> str:
-        """Convert block to HTML with format preservation."""
-        # Try to use original HTML if available
-        if block.original_html and block.tag_name:
-            # For simple cases, replace text in original structure
-            if block.tag_name in ['p', 'div', 'span']:
-                return f'    <p>{self._escape(text)}</p>\n'
-            elif block.tag_name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
-                return f'    <{block.tag_name}>{self._escape(text)}</{block.tag_name}>\n'
-            elif block.tag_name == 'li':
-                return f'    <p>• {self._escape(text)}</p>\n'
-            elif block.tag_name == 'blockquote':
-                return f'    <blockquote>{self._escape(text)}</blockquote>\n'
-            elif block.tag_name == 'pre':
-                return f'    <pre><code>{self._escape(text)}</code></pre>\n'
+    def _block_to_html(self, block: Block, images: Dict[str, bytes] = None) -> str:
+        """Convert block to HTML with format preservation and image support."""
+        import base64
         
-        # Fallback based on block type
-        if block.type == 'heading':
-            return f'    <h3>{self._escape(text)}</h3>\n'
-        elif block.type == 'quote':
-            return f'    <blockquote>{self._escape(text)}</blockquote>\n'
-        elif block.type == 'list':
-            return f'    <p>• {self._escape(text)}</p>\n'
-        elif block.type == 'code':
-            return f'    <pre><code>{self._escape(text)}</code></pre>\n'
+        # Handle image blocks
+        if block.type == 'image':
+            img_data = block.image_data
+            if not img_data and images and block.image_filename:
+                img_data = images.get(block.image_filename)
+            
+            if img_data:
+                # Detect image type
+                if img_data[:8] == b'\x89PNG\r\n\x1a\n':
+                    mime = 'image/png'
+                elif img_data[:2] == b'\xff\xd8':
+                    mime = 'image/jpeg'
+                elif img_data[:6] in (b'GIF87a', b'GIF89a'):
+                    mime = 'image/gif'
+                else:
+                    mime = 'image/png'  # Default
+                
+                b64 = base64.b64encode(img_data).decode('utf-8')
+                html = f'    <img class="book-image" src="data:{mime};base64,{b64}" alt="{self._escape(block.image_alt)}">\n'
+                if block.image_alt:
+                    html += f'    <p class="image-caption">{self._escape(block.image_alt)}</p>\n'
+                return html
+            else:
+                # Image data not available, show placeholder
+                return f'    <p class="image-caption">[Image: {self._escape(block.image_filename or "unavailable")}]</p>\n'
+        
+        text = block.translated_text or block.source_text
+        css_class = f' class="{block.css_classes}"' if block.css_classes else ''
+        
+        # Use appropriate tag based on block type
+        if block.tag_name in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']:
+            return f'    <{block.tag_name}{css_class}>{self._escape(text)}</{block.tag_name}>\n'
+        elif block.type == 'heading':
+            tag = block.tag_name if block.tag_name in ['h1', 'h2', 'h3', 'h4'] else 'h3'
+            return f'    <{tag}{css_class}>{self._escape(text)}</{tag}>\n'
+        elif block.type == 'quote' or block.tag_name == 'blockquote':
+            return f'    <blockquote{css_class}>{self._escape(text)}</blockquote>\n'
+        elif block.type == 'list' or block.tag_name == 'li':
+            return f'    <p{css_class}>• {self._escape(text)}</p>\n'
+        elif block.type == 'code' or block.tag_name == 'pre':
+            return f'    <pre{css_class}><code>{self._escape(text)}</code></pre>\n'
         else:
-            return f'    <p>{self._escape(text)}</p>\n'
+            return f'    <p{css_class}>{self._escape(text)}</p>\n'
     
     def _escape(self, text: str) -> str:
         """Escape HTML entities."""
@@ -836,7 +991,7 @@ class BookExporter:
             .replace('"', '&quot;'))
     
     def export_epub(self, book: Book, output_path: str):
-        """Export as EPUB with improved formatting."""
+        """Export as EPUB with images and improved formatting."""
         epub_book = epub.EpubBook()
         epub_book.set_identifier(f"ebook-translator-{book.title}")
         epub_book.set_title(book.title)
@@ -844,7 +999,34 @@ class BookExporter:
         if book.author:
             epub_book.add_author(book.author)
         
-        # Add CSS for better EPUB styling
+        # Add images to EPUB
+        image_items = {}
+        if book.images:
+            for img_name, img_data in book.images.items():
+                # Skip duplicate paths (we stored both full path and filename)
+                if '/' in img_name:
+                    continue
+                
+                # Detect media type
+                if img_data[:8] == b'\x89PNG\r\n\x1a\n':
+                    media_type = 'image/png'
+                elif img_data[:2] == b'\xff\xd8':
+                    media_type = 'image/jpeg'
+                elif img_data[:6] in (b'GIF87a', b'GIF89a'):
+                    media_type = 'image/gif'
+                else:
+                    media_type = 'image/png'
+                
+                img_item = epub.EpubItem(
+                    uid=f"img_{img_name}",
+                    file_name=f"images/{img_name}",
+                    media_type=media_type,
+                    content=img_data
+                )
+                epub_book.add_item(img_item)
+                image_items[img_name] = f"images/{img_name}"
+        
+        # Add CSS for better EPUB styling with image support
         css_content = '''
         body { 
             font-family: Georgia, serif; 
@@ -877,6 +1059,19 @@ class BookExporter:
             border-top: 1px dashed #ccc;
             padding-top: 0.5em;
         }
+        .book-image {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin: 1em auto;
+        }
+        .image-caption {
+            text-align: center;
+            font-style: italic;
+            color: #666;
+            font-size: 0.9em;
+            margin-top: 0.5em;
+        }
         '''
         css = epub.EpubItem(uid="style", file_name="style.css", media_type="text/css", content=css_content)
         epub_book.add_item(css)
@@ -893,18 +1088,28 @@ class BookExporter:
                     content += f'<div class="page-marker" id="page-{block.page_number}">— Page {block.page_number} —</div>\n'
                     last_page = block.page_number
                 
+                # Handle image blocks
+                if block.type == 'image':
+                    img_path = image_items.get(block.image_filename, '')
+                    if img_path:
+                        content += f'<img class="book-image" src="{img_path}" alt="{self._escape(block.image_alt)}"/>\n'
+                        if block.image_alt:
+                            content += f'<p class="image-caption">{self._escape(block.image_alt)}</p>\n'
+                    continue
+                
                 text = block.translated_text or block.source_text
+                css_class = f' class="{block.css_classes}"' if block.css_classes else ''
                 
                 # Use appropriate tag based on block type
                 if block.type == 'heading':
                     tag = block.tag_name if block.tag_name in ['h1', 'h2', 'h3', 'h4'] else 'h3'
-                    content += f'<{tag}>{self._escape(text)}</{tag}>\n'
+                    content += f'<{tag}{css_class}>{self._escape(text)}</{tag}>\n'
                 elif block.type == 'quote':
-                    content += f'<blockquote>{self._escape(text)}</blockquote>\n'
+                    content += f'<blockquote{css_class}>{self._escape(text)}</blockquote>\n'
                 elif block.type == 'code':
-                    content += f'<pre><code>{self._escape(text)}</code></pre>\n'
+                    content += f'<pre{css_class}><code>{self._escape(text)}</code></pre>\n'
                 else:
-                    content += f'<p>{self._escape(text)}</p>\n'
+                    content += f'<p{css_class}>{self._escape(text)}</p>\n'
             
             epub_ch = epub.EpubHtml(title=ch.title, file_name=f"ch_{ch.id}.xhtml")
             epub_ch.set_content(f'''<?xml version="1.0" encoding="UTF-8"?>

@@ -16,6 +16,8 @@ class BookIR:
     """Intermediate representation of a book."""
     metadata: Dict[str, Any] = field(default_factory=dict)
     chapters: List[Dict[str, Any]] = field(default_factory=list)
+    images: Dict[str, bytes] = field(default_factory=dict)  # filename -> image data
+    original_css: str = ""  # Original CSS styles from EPUB
 
 
 class BookParser:
@@ -43,7 +45,7 @@ class BookParser:
         return self.parsers[ext](file_path)
     
     def _parse_epub(self, file_path: str) -> BookIR:
-        """Parse EPUB file with HTML preservation and page detection."""
+        """Parse EPUB file with HTML preservation, images, and page detection."""
         book = epub.read_epub(file_path)
         
         # Extract metadata
@@ -53,6 +55,21 @@ class BookParser:
             "language": self._get_epub_metadata(book, "language"),
             "publisher": self._get_epub_metadata(book, "publisher"),
         }
+        
+        # Extract all images
+        images: Dict[str, bytes] = {}
+        for item in book.get_items():
+            if item.get_type() == ebooklib.ITEM_IMAGE:
+                img_name = item.get_name()
+                img_filename = Path(img_name).name
+                images[img_filename] = item.get_content()
+                images[img_name] = item.get_content()
+        
+        # Extract CSS
+        original_css = ""
+        for item in book.get_items():
+            if item.get_type() == ebooklib.ITEM_STYLE:
+                original_css += item.get_content().decode("utf-8", errors="ignore") + "\n"
         
         # Track page numbers across entire book
         self._current_page = 1
@@ -78,15 +95,21 @@ class BookParser:
                 # Extract structured content with HTML preserved
                 body = soup.find("body")
                 if body:
-                    blocks = self._extract_blocks_with_html(body)
+                    blocks = self._extract_blocks_with_html(body, images)
                     if blocks:
                         chapters.append({
                             "title": title,
                             "blocks": blocks,  # List of structured blocks
                             "html": str(body),
+                            "file_name": item.get_name(),
                         })
         
-        return BookIR(metadata=metadata, chapters=chapters)
+        return BookIR(
+            metadata=metadata, 
+            chapters=chapters,
+            images=images,
+            original_css=original_css
+        )
     
     def _get_epub_metadata(self, book: epub.EpubBook, key: str) -> Optional[str]:
         """Extract metadata from EPUB."""
@@ -98,13 +121,18 @@ class BookParser:
             pass
         return None
     
-    def _extract_blocks_with_html(self, element) -> List[Dict[str, Any]]:
+    def _extract_blocks_with_html(self, element, images: Dict[str, bytes] = None) -> List[Dict[str, Any]]:
         """Extract content blocks with original HTML preserved.
+        
+        Args:
+            element: BeautifulSoup element to parse
+            images: Dict of image filename -> image data
         
         Returns:
             List of block dicts with: html, text, tag, page_num, block_type
         """
         blocks = []
+        images = images or {}
         
         for child in element.children:
             if not hasattr(child, "name") or child.name is None:
@@ -191,13 +219,21 @@ class BookParser:
                         block_type="paragraph"
                     ))
             elif child.name == "img":
-                # Image block
+                # Image block with data
+                src = child.get('src', '')
+                alt = child.get('alt', '')
+                img_filename = Path(src).name if src else ''
+                img_data = images.get(img_filename) or images.get(src)
+                
                 blocks.append(self._create_block_dict(
                     html=str(child),
-                    text="[Image]",
+                    text=alt or f"[Image: {img_filename}]",
                     tag="img",
                     block_type="image",
-                    skip=True
+                    skip=True,
+                    image_data=img_data,
+                    image_filename=img_filename or src,
+                    image_alt=alt
                 ))
         
         return blocks
@@ -208,7 +244,10 @@ class BookParser:
         text: str,
         tag: str,
         block_type: str,
-        skip: bool = False
+        skip: bool = False,
+        image_data: bytes = None,
+        image_filename: str = "",
+        image_alt: str = ""
     ) -> Dict[str, Any]:
         """Create a block dictionary with page number tracking."""
         # Update virtual page if no real page breaks
@@ -218,7 +257,7 @@ class BookParser:
                 self._current_page += 1
                 self._char_count_for_virtual_page = 0
         
-        return {
+        block = {
             "html": html,
             "text": text,
             "tag": tag,
@@ -226,6 +265,16 @@ class BookParser:
             "page_num": self._current_page,
             "skip": skip,
         }
+        
+        # Add image fields if present
+        if image_data is not None:
+            block["image_data"] = image_data
+        if image_filename:
+            block["image_filename"] = image_filename
+        if image_alt:
+            block["image_alt"] = image_alt
+        
+        return block
     
     def _is_page_break(self, element) -> bool:
         """Check if element is a page break marker."""
