@@ -1,0 +1,5 @@
+google-generativeai>=0.8.0
+beautifulsoup4>=4.12.0
+ebooklib>=0.18
+lxml>=5.0.0
+pyinstaller>=6.0.0

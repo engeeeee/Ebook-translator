@@ -1,0 +1,1 @@
+"""Ebook Translator Backend Application."""
